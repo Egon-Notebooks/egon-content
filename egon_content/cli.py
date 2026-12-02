@@ -14,6 +14,7 @@ Usage examples:
 
 import os
 import re
+from contextlib import contextmanager
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
@@ -80,14 +81,11 @@ def _get_client() -> anthropic.Anthropic:
     return anthropic.Anthropic(api_key=api_key)
 
 
-def _generate_body(client: anthropic.Anthropic, topic: str) -> tuple[str, list[str]]:
+@contextmanager
+def _api_errors():
+    """Turn Anthropic API errors into a short message and exit code 1."""
     try:
-        message = client.messages.create(
-            model=MODEL,
-            max_tokens=MAX_TOKENS,
-            system=SYSTEM_PROMPT,
-            messages=[{"role": "user", "content": build_user_prompt(topic)}],
-        )
+        yield
     except anthropic.RateLimitError:
         typer.echo("Error: API rate limit reached. Wait a moment and try again.", err=True)
         raise typer.Exit(code=1)
@@ -96,13 +94,33 @@ def _generate_body(client: anthropic.Anthropic, topic: str) -> tuple[str, list[s
         raise typer.Exit(code=1)
     except anthropic.APIConnectionError:
         typer.echo(
-            "Error: Could not reach the Anthropic API. Check your internet connection.",
-            err=True,
+            "Error: Could not reach the Anthropic API. Check your internet connection.", err=True
         )
         raise typer.Exit(code=1)
     except anthropic.APIError as e:
         typer.echo(f"Error: API request failed — {e}", err=True)
         raise typer.Exit(code=1)
+
+
+def _select_personas(slug: str | None) -> list:
+    """All demo personas, or the one named by *slug* (exit 1 if unknown)."""
+    if not slug:
+        return PERSONAS
+    if slug not in PERSONAS_BY_SLUG:
+        available = ", ".join(p.slug for p in PERSONAS)
+        typer.echo(f"Error: Unknown persona '{slug}'. Available: {available}", err=True)
+        raise typer.Exit(code=1)
+    return [PERSONAS_BY_SLUG[slug]]
+
+
+def _generate_body(client: anthropic.Anthropic, topic: str) -> tuple[str, list[str]]:
+    with _api_errors():
+        message = client.messages.create(
+            model=MODEL,
+            max_tokens=MAX_TOKENS,
+            system=SYSTEM_PROMPT,
+            messages=[{"role": "user", "content": build_user_prompt(topic)}],
+        )
     return parse_response(message.content[0].text)
 
 
@@ -361,11 +379,6 @@ def illustrate(
     The style is fixed as a hand-drawn pencil sketch. Edit prompts/pencil_style.txt
     to tweak the style without touching code.
     """
-    api_key = os.getenv("OPENAI_API_KEY")
-    if not api_key:
-        typer.echo("Error: OPENAI_API_KEY is not set. Add it to your .env file.", err=True)
-        raise typer.Exit(code=1)
-
     if output is None:
         slug = re.sub(r"[^a-z0-9]+", "-", description.lower()).strip("-")[:50]
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -376,10 +389,7 @@ def illustrate(
         generate_illustration(
             description, output, size=size, quality=quality, transparent=transparent
         )
-    except ValueError as e:
-        typer.echo(f"Error: {e}", err=True)
-        raise typer.Exit(code=1)
-    except EnvironmentError as e:
+    except (ValueError, EnvironmentError) as e:  # bad option, or no OPENAI_API_KEY
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(code=1)
     except OpenAIError as e:
@@ -411,68 +421,42 @@ def demo_journals(
     start = date(2025, 1, 1)
     end = date(2025, 12, 31)
 
-    personas = PERSONAS
-    if persona_slug:
-        if persona_slug not in PERSONAS_BY_SLUG:
-            available = ", ".join(p.slug for p in PERSONAS)
-            typer.echo(f"Error: Unknown persona '{persona_slug}'. Available: {available}", err=True)
-            raise typer.Exit(code=1)
-        personas = [PERSONAS_BY_SLUG[persona_slug]]
+    personas = _select_personas(persona_slug)
+
+    formatter = format_obsidian if app_name == App.obsidian else format_logseq
+
+    def journal_dir(persona) -> Path:
+        base = OUTPUT_ROOT / "demo" / persona.slug
+        return base / "obsidian" if app_name == App.obsidian else base / "logseq" / "journals"
 
     if dry_run:
         for persona in personas:
             dates = plan_persona_entries(persona, start, end)
             typer.echo(f"\nPersona: {persona.name} ({persona.slug}) — {len(dates)} entries")
             for d in dates:
-                if app_name == App.obsidian:
-                    filename = f"Journal — {d.strftime('%Y-%m-%d')}.md"
-                    path = OUTPUT_ROOT / "demo" / persona.slug / "obsidian" / filename
-                else:
-                    filename = d.strftime("%Y_%m_%d") + ".md"
-                    path = OUTPUT_ROOT / "demo" / persona.slug / "logseq" / "journals" / filename
+                path = journal_dir(persona) / formatter(d, "", "", "", [])[0]
                 status = "(exists)" if path.exists() else "(new)"
                 typer.echo(f"  [dry-run] {path.relative_to(OUTPUT_ROOT)} {status}")
         return
 
     client = _get_client()
-    formatter = format_obsidian if app_name == App.obsidian else format_logseq
-
     for persona in personas:
         typer.echo(f"\nGenerating journal for {persona.name} ({persona.slug}) ...")
-
-        if app_name == App.obsidian:
-            out_dir = OUTPUT_ROOT / "demo" / persona.slug / "obsidian"
-        else:
-            out_dir = OUTPUT_ROOT / "demo" / persona.slug / "logseq" / "journals"
+        out_dir = journal_dir(persona)
         out_dir.mkdir(parents=True, exist_ok=True)
-
-        try:
+        with _api_errors():
             entries = generate_persona_entries(client, persona, start, end)
-        except anthropic.RateLimitError:
-            typer.echo("Error: API rate limit reached. Wait a moment and try again.", err=True)
-            raise typer.Exit(code=1)
-        except anthropic.AuthenticationError:
-            typer.echo(
-                "Error: Invalid API key. Check ANTHROPIC_API_KEY in your .env file.", err=True
-            )
-            raise typer.Exit(code=1)
-        except anthropic.APIError as e:
-            typer.echo(f"Error: API request failed — {e}", err=True)
-            raise typer.Exit(code=1)
 
         written = 0
-        skipped = 0
         for entry in entries:
             filename, content = formatter(
                 entry.date, entry.body, entry.mood, entry.energy, entry.tags
             )
             dest = out_dir / filename
-            if dest.exists():
-                skipped += 1
-                continue
-            dest.write_text(content, encoding="utf-8")
-            written += 1
-
+            if not dest.exists():
+                dest.write_text(content, encoding="utf-8")
+                written += 1
+        skipped = len(entries) - written
         typer.echo(f"  {written} entries written, {skipped} skipped (already exist) -> {out_dir}")
 
     typer.echo(f"\nDone. Demo journals saved to {OUTPUT_ROOT / 'demo'}")
@@ -490,13 +474,7 @@ def demo_portraits(
     Written to generated_content/demo/<persona-slug>/portrait.webp. The personas are
     fictional, and the prompt asks for a face that resembles no real person.
     """
-    personas = PERSONAS
-    if persona_slug:
-        if persona_slug not in PERSONAS_BY_SLUG:
-            available = ", ".join(p.slug for p in PERSONAS)
-            typer.echo(f"Error: Unknown persona '{persona_slug}'. Available: {available}", err=True)
-            raise typer.Exit(code=1)
-        personas = [PERSONAS_BY_SLUG[persona_slug]]
+    personas = _select_personas(persona_slug)
     for persona in personas:
         path = OUTPUT_ROOT / "demo" / persona.slug / "portrait.webp"
         typer.echo(f"  {persona.name} ...")
@@ -526,13 +504,7 @@ def demo_health(
 
     from egon_content.demo.health import write_export
 
-    personas = PERSONAS
-    if persona_slug:
-        if persona_slug not in PERSONAS_BY_SLUG:
-            available = ", ".join(p.slug for p in PERSONAS)
-            typer.echo(f"Error: Unknown persona '{persona_slug}'. Available: {available}", err=True)
-            raise typer.Exit(code=1)
-        personas = [PERSONAS_BY_SLUG[persona_slug]]
+    personas = _select_personas(persona_slug)
 
     for persona in personas:
         journal_dir = OUTPUT_ROOT / "demo" / persona.slug / "obsidian"
@@ -549,19 +521,9 @@ def demo_health(
 @app.command(name="list-packs")
 def list_packs() -> None:
     """List all available topic packs and their topics."""
-    typer.echo("Base graph packs:\n")
-    for pack_name, topics in PACKS.items():
-        if pack_name not in BASE_PACKS:
-            continue
-        typer.echo(f"  {pack_name}")
-        for topic in topics:
-            typer.echo(f"    - {topic}")
-        typer.echo()
-    typer.echo("Supplementary packs:\n")
-    for pack_name, topics in PACKS.items():
-        if pack_name in BASE_PACKS:
-            continue
-        typer.echo(f"  {pack_name}")
-        for topic in topics:
-            typer.echo(f"    - {topic}")
-        typer.echo()
+    for heading, in_base in (("Base graph packs", True), ("Supplementary packs", False)):
+        typer.echo(f"{heading}:\n")
+        for pack_name, topics in PACKS.items():
+            if (pack_name in BASE_PACKS) == in_base:
+                typer.echo(f"  {pack_name}")
+                typer.echo("".join(f"    - {topic}\n" for topic in topics))
