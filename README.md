@@ -2,6 +2,7 @@
 
 [![Tests](https://github.com/Egon-Notebooks/egon-content/actions/workflows/tests.yml/badge.svg)](https://github.com/Egon-Notebooks/egon-content/actions/workflows/tests.yml)
 [![Lint](https://github.com/Egon-Notebooks/egon-content/actions/workflows/lint.yml/badge.svg)](https://github.com/Egon-Notebooks/egon-content/actions/workflows/lint.yml)
+[![Coverage](https://raw.githubusercontent.com/Egon-Notebooks/egon-content/badges/coverage.svg)](.github/workflows/tests.yml)
 [![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
 [![Python 3.13+](https://img.shields.io/badge/python-3.13%2B-blue)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)

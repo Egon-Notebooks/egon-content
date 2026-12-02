@@ -130,6 +130,14 @@ def generate_month(
     return _parse_response(message.content[0].text, dates)
 
 
+def _months(start: date, end: date):
+    """Yield (year, month) from the month of *start* to the month of *end*, inclusive."""
+    year, month = start.year, start.month
+    while (year, month) <= (end.year, end.month):
+        yield year, month
+        year, month = (year + 1, 1) if month == 12 else (year, month + 1)
+
+
 def generate_persona_entries(
     client: anthropic.Anthropic,
     persona: Persona,
@@ -138,31 +146,13 @@ def generate_persona_entries(
     model: str = "claude-sonnet-4-6",
 ) -> list[EntryData]:
     """Generate all journal entries for a persona across a date range."""
-    entries: list[EntryData] = []
-
-    year, month = start.year, start.month
-    while (year, month) <= (end.year, end.month):
-        month_entries = generate_month(client, persona, year, month, model)
-        entries.extend(month_entries)
-
-        month += 1
-        if month > 12:
-            month = 1
-            year += 1
-
-    return entries
+    return [e for y, m in _months(start, end) for e in generate_month(client, persona, y, m, model)]
 
 
 def plan_persona_entries(persona: Persona, start: date, end: date) -> list[date]:
     """Return the list of dates that would be generated, without making API calls."""
-    dates: list[date] = []
-    year, month = start.year, start.month
-    while (year, month) <= (end.year, end.month):
-        dates.extend(
-            _select_entry_dates(year, month, persona, _month_seed(persona.slug, year, month))
-        )
-        month += 1
-        if month > 12:
-            month = 1
-            year += 1
-    return dates
+    return [
+        d
+        for y, m in _months(start, end)
+        for d in _select_entry_dates(y, m, persona, _month_seed(persona.slug, y, m))
+    ]
